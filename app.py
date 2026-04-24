@@ -9,15 +9,20 @@ from arena_api.system import system
 
 SAVE_KEY = "S"
 QUIT_KEY = "Q"
+RESET_ORBIT_KEY = "Z"
 WINDOW_TITLE = (
-    f"TOFEVAL Helios Viewer [{SAVE_KEY}=save, {QUIT_KEY}=quit, Shift+LClick=pick XYZ]"
+    f"TOFEVAL Helios Viewer [{SAVE_KEY}=save, {QUIT_KEY}=quit, "
+    f"Shift+LClick=pick XYZ, MMB-drag=orbit cloud, {RESET_ORBIT_KEY}=reset orbit]"
 )
 DEPTH_RANGE_MM = (0.0, 5000.0)
 DEFAULT_ZOOM = 0.05
 PICK_PIXEL_RADIUS = 8.0
 GLFW_MOUSE_BUTTON_LEFT = 0
+GLFW_MOUSE_BUTTON_MIDDLE = 2
+GLFW_RELEASE = 0
 GLFW_PRESS = 1
 GLFW_MOD_SHIFT = 0x0001
+ORBIT_RAD_PER_PIXEL = np.deg2rad(0.5)
 DEPTH_COLORMAP = np.asarray(
     [
         [0.18995, 0.07176, 0.23217],
@@ -283,9 +288,28 @@ class ViewerState:
         self.should_exit = False
         self.mouse_x = 0.0
         self.mouse_y = 0.0
+        self.rotation = np.eye(3, dtype=np.float64)
+        self.middle_pressed = False
 
     def set_points(self, points):
         self.latest_points = np.asarray(points, dtype=np.float64)
+
+    def displayed_points(self):
+        points = self.latest_points
+        if len(points) == 0 or np.array_equal(self.rotation, np.eye(3)):
+            return points
+        centroid = np.mean(points, axis=0)
+        return (points - centroid) @ self.rotation.T + centroid
+
+    @staticmethod
+    def _rotation_x(theta):
+        c, s = np.cos(theta), np.sin(theta)
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=np.float64)
+
+    @staticmethod
+    def _rotation_y(theta):
+        c, s = np.cos(theta), np.sin(theta)
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
 
     def on_save(self, _vis):
         if len(self.latest_points) == 0:
@@ -302,12 +326,34 @@ class ViewerState:
         self.should_exit = True
         return False
 
+    def on_reset_orbit(self, _vis):
+        if np.array_equal(self.rotation, np.eye(3)):
+            return False
+        self.rotation = np.eye(3, dtype=np.float64)
+        print("Orbit rotation reset.")
+        return True
+
     def on_mouse_move(self, _vis, x, y):
-        self.mouse_x = float(x)
-        self.mouse_y = float(y)
+        new_x, new_y = float(x), float(y)
+        dx = new_x - self.mouse_x
+        dy = new_y - self.mouse_y
+        self.mouse_x, self.mouse_y = new_x, new_y
+
+        if self.middle_pressed and (dx or dy):
+            angle_y = dx * ORBIT_RAD_PER_PIXEL
+            angle_x = dy * ORBIT_RAD_PER_PIXEL
+            delta = self._rotation_x(angle_x) @ self._rotation_y(angle_y)
+            self.rotation = delta @ self.rotation
         return False
 
     def on_mouse_button(self, vis, button, action, mods):
+        if button == GLFW_MOUSE_BUTTON_MIDDLE:
+            if action == GLFW_PRESS:
+                self.middle_pressed = True
+            elif action == GLFW_RELEASE:
+                self.middle_pressed = False
+            return False
+
         if (
             button != GLFW_MOUSE_BUTTON_LEFT
             or action != GLFW_PRESS
@@ -320,6 +366,10 @@ class ViewerState:
             print("No point cloud available to pick from yet.")
             return False
 
+        # Project the currently-displayed (possibly rotated) cloud so the click
+        # lines up with what the user sees, then report the *original* XYZ.
+        displayed = self.displayed_points()
+
         params = vis.get_view_control().convert_to_pinhole_camera_parameters()
         K = np.asarray(params.intrinsic.intrinsic_matrix, dtype=np.float64)
         extrinsic = np.asarray(params.extrinsic, dtype=np.float64)
@@ -328,7 +378,7 @@ class ViewerState:
         viewport_w = int(params.intrinsic.width)
         viewport_h = int(params.intrinsic.height)
 
-        cam_points = points @ R.T + t
+        cam_points = displayed @ R.T + t
         in_front = cam_points[:, 2] > 1e-6
         if not np.any(in_front):
             print("No visible points in front of the camera.")
@@ -376,6 +426,7 @@ def create_visualizer(args, state):
 
     register_key_callback(vis, SAVE_KEY, state.on_save)
     register_key_callback(vis, QUIT_KEY, state.on_quit)
+    register_key_callback(vis, RESET_ORBIT_KEY, state.on_reset_orbit)
     vis.register_mouse_move_callback(state.on_mouse_move)
     vis.register_mouse_button_callback(state.on_mouse_button)
 
@@ -406,6 +457,8 @@ def run_viewer(device, args):
     print(f"Press {SAVE_KEY} to save the current point cloud.")
     print(f"Press {QUIT_KEY} or close the window to exit.")
     print("Shift + Left-click on a point to print its XYZ value.")
+    print("Middle-mouse drag to orbit the displayed cloud (originals unchanged).")
+    print(f"Press {RESET_ORBIT_KEY} to reset the orbit rotation.")
 
     device.GET_BUFFER_TIMEOUT_MILLISEC = args.buffer_timeout_ms
     device.start_stream()
@@ -423,7 +476,7 @@ def run_viewer(device, args):
                 continue
 
             state.set_points(points)
-            cloud.points = o3d.utility.Vector3dVector(points)
+            cloud.points = o3d.utility.Vector3dVector(state.displayed_points())
             cloud.colors = o3d.utility.Vector3dVector(colorize_points(points))
 
             if not geometry_added:
