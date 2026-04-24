@@ -9,9 +9,15 @@ from arena_api.system import system
 
 SAVE_KEY = "S"
 QUIT_KEY = "Q"
-WINDOW_TITLE = f"TOFEVAL Helios Viewer [{SAVE_KEY}=save, {QUIT_KEY}=quit]"
+WINDOW_TITLE = (
+    f"TOFEVAL Helios Viewer [{SAVE_KEY}=save, {QUIT_KEY}=quit, Shift+LClick=pick XYZ]"
+)
 DEPTH_RANGE_MM = (0.0, 5000.0)
 DEFAULT_ZOOM = 0.05
+PICK_PIXEL_RADIUS = 8.0
+GLFW_MOUSE_BUTTON_LEFT = 0
+GLFW_PRESS = 1
+GLFW_MOD_SHIFT = 0x0001
 DEPTH_COLORMAP = np.asarray(
     [
         [0.18995, 0.07176, 0.23217],
@@ -117,8 +123,8 @@ def set_camera_settings(device):
     set_node_value(nodemap, "Scan3dOperatingMode", "Distance5000mmMultiFreq")    
     set_node_value(nodemap, "Scan3dConfidenceThresholdEnable", False)
     set_node_value(nodemap, "Scan3dSpatialFilterEnable", False)
-    set_node_value(nodemap, "TofXyzConversionOffsetZ", 3.0)
-    set_node_value(nodemap, "TofXyzConversionOffsetZRaw", 12)
+    set_node_value(nodemap, "TofXyzConversionOffsetZ", -3.0)
+    set_node_value(nodemap, "TofXyzConversionOffsetZRaw", -12)
     set_node_value(nodemap, "ExposureTimeSelector", 'Exp350Us')
     
     
@@ -268,11 +274,15 @@ def save_points_to_ply(path, points):
 
 
 class ViewerState:
-    def __init__(self, save_dir, save_prefix):
+    def __init__(self, save_dir, save_prefix, window_width, window_height):
         self.save_dir = Path(save_dir)
         self.save_prefix = save_prefix
+        self.window_width = int(window_width)
+        self.window_height = int(window_height)
         self.latest_points = np.empty((0, 3), dtype=np.float64)
         self.should_exit = False
+        self.mouse_x = 0.0
+        self.mouse_y = 0.0
 
     def set_points(self, points):
         self.latest_points = np.asarray(points, dtype=np.float64)
@@ -292,6 +302,63 @@ class ViewerState:
         self.should_exit = True
         return False
 
+    def on_mouse_move(self, _vis, x, y):
+        self.mouse_x = float(x)
+        self.mouse_y = float(y)
+        return False
+
+    def on_mouse_button(self, vis, button, action, mods):
+        if (
+            button != GLFW_MOUSE_BUTTON_LEFT
+            or action != GLFW_PRESS
+            or not (mods & GLFW_MOD_SHIFT)
+        ):
+            return False
+
+        points = self.latest_points
+        if len(points) == 0:
+            print("No point cloud available to pick from yet.")
+            return False
+
+        params = vis.get_view_control().convert_to_pinhole_camera_parameters()
+        K = np.asarray(params.intrinsic.intrinsic_matrix, dtype=np.float64)
+        extrinsic = np.asarray(params.extrinsic, dtype=np.float64)
+        R = extrinsic[:3, :3]
+        t = extrinsic[:3, 3]
+        viewport_w = int(params.intrinsic.width)
+        viewport_h = int(params.intrinsic.height)
+
+        cam_points = points @ R.T + t
+        in_front = cam_points[:, 2] > 1e-6
+        if not np.any(in_front):
+            print("No visible points in front of the camera.")
+            return False
+
+        uvw = cam_points[in_front] @ K.T
+        uv = uvw[:, :2] / uvw[:, 2:3]
+
+        # Mouse is in window coords; intrinsic is in framebuffer pixels.
+        scale_x = viewport_w / max(self.window_width, 1)
+        scale_y = viewport_h / max(self.window_height, 1)
+        mx = self.mouse_x * scale_x
+        my = self.mouse_y * scale_y
+
+        dist2 = (uv[:, 0] - mx) ** 2 + (uv[:, 1] - my) ** 2
+        idx = int(np.argmin(dist2))
+        radius_fb = PICK_PIXEL_RADIUS * max(scale_x, scale_y)
+        if np.sqrt(dist2[idx]) > radius_fb:
+            print(
+                f"No point within {PICK_PIXEL_RADIUS:.0f} px of click "
+                f"({self.mouse_x:.0f}, {self.mouse_y:.0f})."
+            )
+            return False
+
+        p = points[np.nonzero(in_front)[0][idx]]
+        print(
+            f"Picked XYZ: X={p[0]:+8.1f}  Y={p[1]:+8.1f}  Z={p[2]:+8.1f}  (mm)"
+        )
+        return False
+
 
 def register_key_callback(vis, key, callback):
     vis.register_key_callback(ord(key.upper()), callback)
@@ -309,6 +376,8 @@ def create_visualizer(args, state):
 
     register_key_callback(vis, SAVE_KEY, state.on_save)
     register_key_callback(vis, QUIT_KEY, state.on_quit)
+    vis.register_mouse_move_callback(state.on_mouse_move)
+    vis.register_mouse_button_callback(state.on_mouse_button)
 
     render_option = vis.get_render_option()
     render_option.background_color = np.asarray([0.04, 0.04, 0.06], dtype=np.float64)
@@ -327,7 +396,7 @@ def apply_world_view(vis, points):
 
 
 def run_viewer(device, args):
-    state = ViewerState(args.save_dir, args.save_prefix)
+    state = ViewerState(args.save_dir, args.save_prefix, args.width, args.height)
     vis = create_visualizer(args, state)
     geometry_added = False
     world_view_initialized = False
@@ -336,6 +405,7 @@ def run_viewer(device, args):
 
     print(f"Press {SAVE_KEY} to save the current point cloud.")
     print(f"Press {QUIT_KEY} or close the window to exit.")
+    print("Shift + Left-click on a point to print its XYZ value.")
 
     device.GET_BUFFER_TIMEOUT_MILLISEC = args.buffer_timeout_ms
     device.start_stream()
